@@ -28,6 +28,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from html.parser import HTMLParser
 from typing import NoReturn
 
 DEFAULT_TAGS = ["added-by-claude"]
@@ -136,14 +137,19 @@ def dups_guard(force, library, title=None, url=None, doi=None, key=None):
 # ------------------------------------------------- direct arguments
 KNOWN_COMMANDS = (
     "item",
+    "update",
     "import-doi",
     "attach",
+    "reparent",
     "adopt",
     "dups",
     "check",
     "audit",
+    "audit-metadata",
     "fetch-pdf",
     "fill-metadata",
+    "enrich",
+    "to-stored",
     "repair",
     "current",
     "where",
@@ -722,6 +728,127 @@ return 'ok';""",
     print(json.dumps({"key": key, "citationKey": a.key}))
 
 
+def restore_title(library, key, intended_title):
+    """Wait briefly for Linter plugins, then restore intended_title if altered."""
+    if not intended_title:
+        return "ok"
+    time.sleep(3)
+    return js(
+        f"""const lib={lib_js(library)};const it=Zotero.Items.getByLibraryAndKey(lib,{J(key)});
+if(it&&it.getField('title')!=={J(intended_title)}){{it.setField('title',{J(intended_title)});await it.saveTx();return 'fixed';}}
+return 'ok';""",
+        60,
+    )
+
+
+def cmd_update(a):
+    """Update an existing regular item's type, creators, fields, tags, or collections."""
+    creators = parse_creators(None, None, getattr(a, "creator_order", None) or [])
+    has_changes = any(
+        [
+            a.type,
+            a.title,
+            a.key,
+            a.date,
+            a.url,
+            a.field_dict,
+            creators,
+            a.clear_creators,
+            a.replace_creators,
+            a.collection,
+            a.remove_collection,
+            a.tag,
+            a.untag,
+        ]
+    )
+    if not has_changes:
+        die("give at least one field/type/creator/tag/collection option to update")
+    fields = dict(a.field_dict)
+    if a.title:
+        fields["title"] = a.title
+    if a.date:
+        fields["date"] = a.date
+    if a.url:
+        fields["url"] = a.url
+    if a.key:
+        fields["citationKey"] = a.key
+
+    creator_mode = (
+        "replace"
+        if (a.replace_creators or (a.clear_creators and creators))
+        else ("clear" if a.clear_creators else ("append" if creators else "none"))
+    )
+    code = f"""
+const lib={lib_js(a.library)};
+const it=Zotero.Items.getByLibraryAndKey(lib,{J(a.item)});
+if(!it) throw new Error('no item '+{J(a.item)});
+if(!it.isRegularItem()) throw new Error({J(a.item)}+' is not a regular item');
+const origTitle=it.getField('title')||'';
+if({J(a.type or "")}) it.setType(Zotero.ItemTypes.getID({J(a.type or "")}));
+const skipped=[];
+for(const [k,v] of Object.entries({J(fields)})){{
+  try{{it.setField(k,v);}}catch(e){{skipped.push(k);}}
+}}
+const cmode={J(creator_mode)};
+const newCreators={J(creators)};
+if(cmode==='replace') it.setCreators(newCreators);
+else if(cmode==='clear') it.setCreators([]);
+else if(cmode==='append') it.setCreators([...it.getCreators(),...newCreators]);
+for(const t of {J(a.tag or [])}) it.addTag(t);
+for(const t of {J(a.untag or [])}) it.removeTag(t);
+for(const c of {J(a.collection or [])}){{
+  const col=Zotero.Collections.getByLibraryAndKey(lib,c);
+  if(!col) throw new Error('no collection '+c);
+  it.addToCollection(col.id);
+}}
+for(const c of {J(a.remove_collection or [])}){{
+  const col=Zotero.Collections.getByLibraryAndKey(lib,c);
+  if(!col) throw new Error('no collection '+c);
+  it.removeFromCollection(col.id);
+}}
+await it.saveTx();
+return JSON.stringify({{key:it.key,title:it.getField('title')||origTitle,origTitle,skipped}});"""
+    r = js(code, 60)
+    if not isinstance(r, dict) or "key" not in r:
+        die(f"failed to update {a.item}: {r}")
+    intended_title = a.title or r.get("origTitle") or ""
+    t_status = restore_title(a.library, r["key"], intended_title)
+    if r.get("skipped"):
+        print(
+            f"  fields skipped (not valid for item type): {', '.join(r['skipped'])}"
+        )
+    print(f"updated {r['key']} (title: {t_status})")
+
+
+def reparent_existing_attachment(library, att_key, parent_key, title=None, url=None):
+    """Move an existing Zotero attachment item under parent_key and verify."""
+    code = f"""
+const lib={lib_js(library)};
+const att=Zotero.Items.getByLibraryAndKey(lib,{J(att_key)});
+const parent=Zotero.Items.getByLibraryAndKey(lib,{J(parent_key)});
+if(!att) throw new Error('no attachment '+{J(att_key)});
+if(!att.isAttachment()) throw new Error({J(att_key)}+' is not an attachment');
+if(!parent) throw new Error('no parent '+{J(parent_key)});
+if(!parent.isRegularItem()) throw new Error({J(parent_key)}+' is not a regular item');
+att.parentID=parent.id;
+att.setCollections([]);
+if({J(title or "")}) att.setField('title',{J(title or "")});
+if({J(url or "")}) att.setField('url',{J(url or "")});
+await att.saveTx();
+return JSON.stringify({{att:att.key,parent:parent.key,path:await att.getFilePathAsync()}});"""
+    out = js(code, 60)
+    if not isinstance(out, dict) or not out.get("att"):
+        die(f"reparent failed: {out}")
+    print(f"  reparented {out['att']} -> {out['parent']}: {out.get('path') or '-'}")
+    return out
+
+
+def cmd_reparent(a):
+    reparent_existing_attachment(a.library, a.attachment, a.parent, a.title, a.url)
+    if verify_and_repair(a.parent, a.library):
+        sys.exit(3)
+
+
 def cmd_attach(a):
     if not (a.file or a.snapshot):
         die("give --file and/or --snapshot")
@@ -868,24 +995,27 @@ def titles_match(a, b):
     return len(sh) >= 20 and len(sh) >= 0.7 * len(lo) and sh in lo
 
 
-def pdf_text(path, max_chars=6000):
+def pdf_text(path, max_chars=6000, include_last=False):
     try:
         from pypdf import PdfReader  # ty: ignore[unresolved-import]
     except ImportError:
-        die("adopt needs pypdf: pip install pypdf")
+        die("this command needs pypdf: pip install pypdf")
     try:
         reader = PdfReader(path)
     except Exception as e:  # noqa: BLE001 -- any corrupt PDF must fail cleanly here
         die(f"cannot read {path}: {e}")
+    pages = list(reader.pages[:3])
+    if include_last and len(reader.pages) > 3:
+        pages.append(reader.pages[-1])
     out = []
-    for page in reader.pages[:3]:
+    for page in pages:
         try:
             out.append(page.extract_text() or "")
         except Exception:  # noqa: BLE001,S112 -- a bad page must not kill the scan
             continue
-        if sum(map(len, out)) >= max_chars:
+        if not include_last and sum(map(len, out)) >= max_chars:
             break
-    return "\n".join(out)[:max_chars]
+    return "\n".join(out)[:max_chars] if not include_last else "\n".join(out)
 
 
 def filename_hints(path):
@@ -972,8 +1102,428 @@ return 'ok';""",
         60,
     )
     print(f"  title: {t}")
-    link_local_file(a, key, path)
+    attach_adopted_file(a, key, path)
     return key
+
+
+def attach_adopted_file(a, key, path):
+    """Either reparent an existing standalone attachment or link/store a disk file."""
+    existing_att = getattr(a, "_existing_att_key", None)
+    if existing_att:
+        reparent_existing_attachment(
+            a.library, existing_att, key, title="Full Text PDF", url=getattr(a, "_existing_att_url", None)
+        )
+    else:
+        link_local_file(a, key, path)
+
+
+MONTH_MAP = {
+    "january": "01",
+    "jan": "01",
+    "february": "02",
+    "feb": "02",
+    "march": "03",
+    "mar": "03",
+    "april": "04",
+    "apr": "04",
+    "may": "05",
+    "june": "06",
+    "jun": "06",
+    "july": "07",
+    "jul": "07",
+    "august": "08",
+    "aug": "08",
+    "september": "09",
+    "sep": "09",
+    "sept": "09",
+    "october": "10",
+    "oct": "10",
+    "november": "11",
+    "nov": "11",
+    "december": "12",
+    "dec": "12",
+}
+
+
+def _norm_date_str(val):
+    """Normalize common date strings (ISO, PDF D:YYYYMMDD, Month DD YYYY) to YYYY[-MM[-DD]]."""
+    if not val:
+        return ""
+    s = clean_text(str(val))
+    m = re.match(r"D:(\d{4})(\d{2})?(\d{2})?", s)
+    if m:
+        parts = [m.group(1)]
+        if m.group(2):
+            parts.append(m.group(2))
+        if m.group(3):
+            parts.append(m.group(3))
+        return "-".join(parts)
+    m = re.search(r"\b((?:19|20)\d{2})-(\d{2})-(\d{2})\b", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+    m = re.search(r"\b((?:19|20)\d{2})-(\d{2})\b", s)
+    if m:
+        return f"{m.group(1)}-{m.group(2)}"
+    m = re.search(
+        r"\b([A-Za-z]+)\s+(\d{1,2}),?\s+((?:19|20)\d{2})\b", s
+    )
+    if m and m.group(1).lower() in MONTH_MAP:
+        return f"{m.group(3)}-{MONTH_MAP[m.group(1).lower()]}-{int(m.group(2)):02d}"
+    m = re.search(r"\b([A-Za-z]+)\s+((?:19|20)\d{2})\b", s)
+    if m and m.group(1).lower() in MONTH_MAP:
+        return f"{m.group(2)}-{MONTH_MAP[m.group(1).lower()]}"
+    m = re.search(r"\b((?:19|20)\d{2})\b", s)
+    return m.group(1) if m else ""
+
+
+def _split_creator_name(name):
+    """Convert an author string into a Zotero creator dict."""
+    s = clean_text(re.sub(r"[*†‡§]+$", "", str(name or "")).strip())
+    if not s:
+        return None
+    if re.search(
+        r"\b(?:Creative Commons|World Economic Forum|LAION|Inc\.|Ltd\.|Foundation|Commission|Board|Review|University|Institute|Licenses)\b",
+        s,
+        re.IGNORECASE,
+    ):
+        return {"name": s, "creatorType": "author", "fieldMode": 1}
+    if "," in s:
+        last, first = [x.strip() for x in s.split(",", 1)]
+        return {"firstName": first, "lastName": last, "creatorType": "author"}
+    parts = s.split()
+    if len(parts) == 1:
+        return {"name": s, "creatorType": "author", "fieldMode": 1}
+    return {
+        "firstName": " ".join(parts[:-1]),
+        "lastName": parts[-1],
+        "creatorType": "author",
+    }
+
+
+def _split_author_list(raw):
+    """Split a multi-author string like 'A & B' or 'A and B' into Zotero creators."""
+    if not raw:
+        return []
+    if isinstance(raw, list):
+        items = raw
+    else:
+        items = [x.strip() for x in re.split(r"\s*(?:;|&|\band\b)\s*", str(raw)) if x.strip()]
+    out = []
+    for item in items:
+        c = _split_creator_name(item)
+        if c:
+            out.append(c)
+    return out
+
+
+def extract_pdf_metadata(path, url=""):
+    """Extract structured metadata hints from PDF docinfo + first/last page text."""
+    try:
+        from pypdf import PdfReader  # ty: ignore[unresolved-import]
+    except ImportError:
+        return {}
+    try:
+        reader = PdfReader(path)
+    except Exception:  # noqa: BLE001 -- unreadable PDF should degrade to empty dict
+        return {}
+    meta = reader.metadata or {}
+    out = {}
+    if url:
+        out["url"] = url
+
+    raw_title = clean_text(str(meta.get("/Title") or ""))
+    if (
+        raw_title
+        and len(raw_title) >= 8
+        and not re.search(r"\.(?:pdf|docx?|pptx?)$", raw_title, re.IGNORECASE)
+    ):
+        out["title"] = raw_title
+
+    raw_author = clean_text(str(meta.get("/Author") or ""))
+    if raw_author and len(raw_author) <= 120:
+        creators = _split_author_list(raw_author)
+        if creators:
+            out["creators"] = creators
+
+    first_text = (reader.pages[0].extract_text() or "") if reader.pages else ""
+    last_text = (
+        (reader.pages[-1].extract_text() or "") if len(reader.pages) > 1 else first_text
+    )
+
+    m_doi = re.search(r"10\.\d{4,9}/[^\s\"'<>]+", first_text)
+    if m_doi:
+        out["DOI"] = re.sub(r"[.,;:)\]]+$", "", m_doi.group(0))
+
+    m_brief = re.search(
+        r"This brief by\s+([A-Z][^\n\.]+?)\s+is licensed under", last_text
+    )
+    if m_brief:
+        creators = _split_author_list(m_brief.group(1))
+        if creators:
+            out["creators"] = creators
+        out["type"] = "report"
+        out["institution"] = "Creative Commons"
+
+    if "creative commons issue brief" in first_text.lower():
+        out.setdefault("type", "report")
+        out.setdefault("institution", "Creative Commons")
+        m_series = re.search(
+            r"(A Creative Commons Issue Brief:[^\n]+(?:\n[^\n]+)?)", first_text
+        )
+        if m_series:
+            out["seriesTitle"] = clean_text(m_series.group(1))
+
+    if "world economic forum" in (first_text + "\n" + last_text).lower():
+        out.setdefault("type", "report")
+        out.setdefault("institution", "World Economic Forum")
+        if not out.get("creators"):
+            out["creators"] = [
+                {
+                    "name": "World Economic Forum",
+                    "creatorType": "author",
+                    "fieldMode": 1,
+                }
+            ]
+
+    # Law review first-page banner: JOURNAL / VOL. N MONTH YYYY NO. M
+    m_vol = re.search(
+        r"\bVOL\.\s*(\d+)\s+([A-Z]+\s+(?:19|20)\d{2})\s+NO\.\s*(\d+)",
+        first_text,
+        re.IGNORECASE,
+    )
+    if m_vol:
+        out["volume"] = m_vol.group(1)
+        out["issue"] = m_vol.group(3)
+        d_str = _norm_date_str(m_vol.group(2))
+        if d_str:
+            out["date"] = d_str
+        out.setdefault("type", "journalArticle")
+
+    if "date" not in out:
+        for ln in [x.strip() for x in first_text.splitlines()[:8] if x.strip()]:
+            d_str = _norm_date_str(ln)
+            if d_str and len(d_str) >= 7:
+                out["date"] = d_str
+                break
+    if "date" not in out:
+        d_str = _norm_date_str(meta.get("/CreationDate") or meta.get("/ModDate"))
+        if d_str:
+            out["date"] = d_str
+
+    if "title" not in out:
+        lines = [clean_text(ln) for ln in first_text.splitlines() if ln.strip()]
+        for ln in lines[:6]:
+            if len(ln) >= 12 and _norm_date_str(ln) != ln and not ln.isdigit():
+                out["title"] = ln
+                break
+
+    if len(reader.pages) > 1 and out.get("type") == "journalArticle":
+        m_p1 = re.search(r"^\s*(\d{1,4})\s*$", first_text, re.MULTILINE)
+        m_pn = re.search(r"^\s*(\d{1,4})\b", last_text)
+        if m_p1 and m_pn and int(m_pn.group(1)) >= int(m_p1.group(1)):
+            out["pages"] = f"{m_p1.group(1)}-{m_pn.group(1)}"
+
+    return out
+
+
+class MetaHTMLParser(HTMLParser):
+    """Extract meta tags, title, time[datetime], and JSON-LD blocks from HTML."""
+
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.meta_list = {}
+        self.json_ld = []
+        self.times = []
+        self.page_title = ""
+        self._in_title = False
+        self._in_jsonld = False
+        self._buf = []
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        ad = {k.lower(): (v or "") for k, v in attrs if k}
+        if t == "meta":
+            name = (ad.get("property") or ad.get("name") or "").strip().lower()
+            content = ad.get("content", "").strip()
+            if name and content:
+                self.meta.setdefault(name, content)
+                self.meta_list.setdefault(name, []).append(content)
+        elif t == "title":
+            self._in_title = True
+            self._buf = []
+        elif t == "script" and "ld+json" in ad.get("type", "").lower():
+            self._in_jsonld = True
+            self._buf = []
+        elif t == "time" and ad.get("datetime"):
+            self.times.append(ad["datetime"].strip())
+
+    def handle_data(self, data):
+        if self._in_title or self._in_jsonld:
+            self._buf.append(data)
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t == "title" and self._in_title:
+            self._in_title = False
+            if not self.page_title:
+                self.page_title = clean_text("".join(self._buf))
+        elif t == "script" and self._in_jsonld:
+            self._in_jsonld = False
+            raw = "".join(self._buf).strip()
+            if raw:
+                try:
+                    self.json_ld.append(json.loads(raw))
+                except json.JSONDecodeError:
+                    pass
+
+
+def _iter_jsonld_nodes(obj):
+    if isinstance(obj, list):
+        for item in obj:
+            yield from _iter_jsonld_nodes(item)
+    elif isinstance(obj, dict):
+        yield obj
+        if "@graph" in obj:
+            yield from _iter_jsonld_nodes(obj["@graph"])
+
+
+def extract_html_metadata(raw_html):
+    """Extract bibliographic fields from HTML JSON-LD, citation_*, DC.*, og:*, and <time>."""
+    p = MetaHTMLParser()
+    try:
+        p.feed(raw_html)
+    except Exception:  # noqa: BLE001 -- malformed HTML should not abort enrichment
+        return {}
+
+    out = {}
+    ld_nodes = []
+    for block in p.json_ld:
+        ld_nodes.extend(_iter_jsonld_nodes(block))
+
+    # Prefer Article / BlogPosting / ScholarlyArticle / WebPage nodes
+    priority = {
+        "scholarlyarticle": 4,
+        "article": 3,
+        "newsarticle": 3,
+        "blogposting": 3,
+        "webpage": 2,
+    }
+    best_node = None
+    best_score = 0
+    site_name = ""
+    for node in ld_nodes:
+        nt = node.get("@type", "")
+        types = nt if isinstance(nt, list) else [nt]
+        for t in types:
+            tl = str(t).lower()
+            if tl == "website" and node.get("name") and not site_name:
+                site_name = clean_text(str(node["name"]))
+            sc = priority.get(tl, 0)
+            if sc > best_score:
+                best_score = sc
+                best_node = node
+
+    if best_node:
+        if best_node.get("headline") or best_node.get("name"):
+            out["title"] = clean_text(
+                str(best_node.get("headline") or best_node.get("name"))
+            )
+        if best_node.get("datePublished"):
+            d = _norm_date_str(best_node["datePublished"])
+            if d:
+                out["date"] = d
+        elif best_node.get("dateModified"):
+            d = _norm_date_str(best_node["dateModified"])
+            if d:
+                out["date"] = d
+        if best_node.get("description"):
+            out["abstractNote"] = clean_text(str(best_node["description"]))
+        auth = best_node.get("author")
+        if auth:
+            auth_list = auth if isinstance(auth, list) else [auth]
+            creators = []
+            for a in auth_list:
+                nm = a.get("name") if isinstance(a, dict) else str(a)
+                c = _split_creator_name(nm)
+                if c:
+                    creators.append(c)
+            if creators:
+                out["creators"] = creators
+        pub = best_node.get("publisher")
+        if isinstance(pub, dict) and pub.get("name") and not site_name:
+            site_name = clean_text(str(pub["name"]))
+
+    m = p.meta
+    ml = p.meta_list
+
+    # Highwire / Google Scholar citation_* tags override generic webpage metadata
+    if m.get("citation_title"):
+        out["title"] = clean_text(m["citation_title"])
+    if ml.get("citation_author"):
+        creators = [
+            c for a in ml["citation_author"] if (c := _split_creator_name(a)) is not None
+        ]
+        if creators:
+            out["creators"] = creators
+    elif not out.get("creators") and (m.get("author") or m.get("dc.creator")):
+        creators = _split_author_list(m.get("author") or m.get("dc.creator"))
+        if creators:
+            out["creators"] = creators
+
+    for dk in (
+        "citation_publication_date",
+        "citation_date",
+        "article:published_time",
+        "dc.date",
+        "date",
+        "article:modified_time",
+    ):
+        if not out.get("date") and m.get(dk):
+            d = _norm_date_str(m[dk])
+            if d:
+                out["date"] = d
+    if not out.get("date") and p.times:
+        d = _norm_date_str(p.times[0])
+        if d:
+            out["date"] = d
+
+    if m.get("citation_journal_title"):
+        out["publicationTitle"] = clean_text(m["citation_journal_title"])
+    if m.get("citation_volume"):
+        out["volume"] = clean_text(m["citation_volume"])
+    if m.get("citation_issue"):
+        out["issue"] = clean_text(m["citation_issue"])
+    if m.get("citation_firstpage"):
+        fp = clean_text(m["citation_firstpage"])
+        lp = clean_text(m.get("citation_lastpage", ""))
+        out["pages"] = f"{fp}-{lp}" if lp and lp != fp else fp
+    if m.get("citation_doi"):
+        out["DOI"] = clean_text(m["citation_doi"])
+
+    if not out.get("title") and (m.get("og:title") or m.get("dc.title") or p.page_title):
+        out["title"] = clean_text(m.get("og:title") or m.get("dc.title") or p.page_title)
+    if not out.get("abstractNote") and (
+        m.get("og:description") or m.get("description")
+    ):
+        out["abstractNote"] = clean_text(
+            m.get("og:description") or m.get("description")
+        )
+    site = m.get("og:site_name") or site_name
+    if site:
+        out["siteName"] = clean_text(site)
+        if out.get("title") and out["title"].endswith(f" - {out['siteName']}"):
+            out["title"] = out["title"][: -len(f" - {out['siteName']}")].strip()
+        if not out.get("creators") and not re.search(
+            r"\b(?:Twitter|X \(formerly Twitter\)|YouTube|Medium|Substack|SSRN|arXiv)\b",
+            out["siteName"],
+            re.IGNORECASE,
+        ):
+            c = _split_creator_name(out["siteName"])
+            if c:
+                out["creators"] = [c]
+
+    return out
 
 
 def link_local_file(a, key, path):
@@ -992,8 +1542,72 @@ return {{key:x.key,path:x.attachmentPath}};"""
     print(f"  linked {out['key']}: {out['path']}")
 
 
+def _create_fallback_item(a, fb, path):
+    """Create a parent item from PDF metadata fallback when DOI/OpenAlex fail."""
+    itype = fb.get("type") or "report"
+    fields = {"title": fb["title"]}
+    for fk in (
+        "date",
+        "url",
+        "institution",
+        "seriesTitle",
+        "publicationTitle",
+        "volume",
+        "issue",
+        "pages",
+        "DOI",
+    ):
+        if fb.get(fk):
+            fields[fk] = fb[fk]
+    creators = fb.get("creators") or []
+    tags = (a.tag or []) + ([] if a.no_default_tags else DEFAULT_TAGS)
+    dups_guard(a.force, a.library, fb["title"], fb.get("url"), fb.get("DOI"), a.key)
+    code = f"""
+const lib={lib_js(a.library)};
+const it=new Zotero.Item({J(itype)});it.libraryID=lib;
+for(const [k,v] of Object.entries({J(fields)})){{try{{it.setField(k,v);}}catch(e){{}}}}
+it.setCreators({J(creators)});
+if({J(a.key or "")}) it.setField('citationKey',{J(a.key or "")});
+for(const t of {J(tags)}) it.addTag(t);
+for(const c of {J(a.collection or [])}){{const col=Zotero.Collections.getByLibraryAndKey(lib,c);
+  if(!col) throw new Error('no collection '+c); it.addToCollection(col.id);}}
+await it.saveTx();return it.key;"""
+    key = js(code, 60)
+    if not isinstance(key, str):
+        die("fallback item creation did not confirm; check Zotero before retrying")
+    print(f"created {key} ({itype} via PDF metadata)")
+    t_status = restore_title(a.library, key, fb["title"])
+    print(f"  title: {t_status}")
+    attach_adopted_file(a, key, path)
+    return key
+
+
 def cmd_adopt(a):
-    path = os.path.abspath(os.path.expanduser(a.file))
+    raw_target = a.file.strip()
+    if re.fullmatch(r"[A-Z2-9]{8}", raw_target):
+        info = js(
+            f"""const lib={lib_js(a.library)};
+const att=Zotero.Items.getByLibraryAndKey(lib,{J(raw_target)});
+if(!att) throw new Error('no item '+{J(raw_target)});
+if(!att.isAttachment()) throw new Error({J(raw_target)}+' is not an attachment');
+if(att.parentItem) throw new Error({J(raw_target)}+' already has parent '+att.parentItem.key);
+const fp=await att.getFilePathAsync();
+const cols=att.getCollections().map(id=>Zotero.Collections.get(id).key);
+return JSON.stringify({{key:att.key,path:fp,url:att.getField('url')||'',cols}});""",
+            30,
+        )
+        if not isinstance(info, dict) or not info.get("path"):
+            die(f"attachment {raw_target} has no file path: {info}")
+        path = info["path"]
+        a._existing_att_key = info["key"]
+        a._existing_att_url = info.get("url") or ""
+        if not a.collection and info.get("cols"):
+            a.collection = info["cols"]
+    else:
+        path = os.path.abspath(os.path.expanduser(raw_target))
+        a._existing_att_key = None
+        a._existing_att_url = ""
+
     if not os.path.isfile(path):
         die(f"no such file: {path}")
     if not path.lower().endswith(".pdf"):
@@ -1010,6 +1624,7 @@ def cmd_adopt(a):
         if m:
             arxiv_id = m.group(1)
             print(f"  arXiv ID found in PDF: {arxiv_id}")
+    fallback = None
     if not doi and not arxiv_id:
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         cands = []
@@ -1018,10 +1633,6 @@ def cmd_adopt(a):
                 cands.append(ln)
                 if len(cands) >= 3 or ln.endswith((".", ":", "?")):
                     break
-        if not cands:
-            die(
-                "could not find a title-like line on page 1; attach manually with `item` + `attach --file`"
-            )
         tried = []
         for n in (3, 2, 1):
             if len(cands) >= n:
@@ -1064,13 +1675,29 @@ def cmd_adopt(a):
             if doi:
                 break
         if not doi:
-            print(f"  tried: {[c[:60] for c in tried]}")
-            die(
-                "no confident OpenAlex match; attach manually with `item` + `attach --file`"
-            )
+            fb = extract_pdf_metadata(path, url=a._existing_att_url)
+            if fb.get("title") and (fb.get("creators") or fb.get("date")):
+                fallback = fb
+                print(
+                    f"  PDF metadata fallback: {fb.get('type', 'report')} "
+                    f"{fb.get('title', '')[:70]} ({fb.get('date', '-')})"
+                )
+            else:
+                print(f"  tried: {[c[:60] for c in tried]}")
+                die(
+                    "no confident OpenAlex or PDF metadata match; attach manually with `item` + `attach --file`"
+                )
     if a.dry_run:
-        label = doi if doi else f"arXiv:{arxiv_id}"
-        print(f"  dry-run: would import {label} and link {path}")
+        if fallback:
+            label = f"PDF fallback ({fallback.get('title', '')[:60]})"
+        else:
+            label = doi if doi else f"arXiv:{arxiv_id}"
+        verb = "reparent" if a._existing_att_key else "link"
+        print(f"  dry-run: would import {label} and {verb} {path}")
+        return
+    if fallback:
+        key = _create_fallback_item(a, fallback, path)
+        print(json.dumps({"key": key, "fallback": True}))
         return
     if arxiv_id and not doi:
         key = adopt_arxiv(a, arxiv_id, path)
@@ -1111,7 +1738,7 @@ def cmd_adopt(a):
             continue
     if not key:
         die("import-doi gave no item key")
-    link_local_file(a, key, path)
+    attach_adopted_file(a, key, path)
 
 
 def cmd_import_doi(a):
@@ -1783,6 +2410,355 @@ return JSON.stringify(out);"""
         print("dry-run: run with --apply to write changes")
 
 
+def _fetch_html_url(url, timeout=20):
+    try:
+        req = urllib.request.Request(
+            url, headers={"User-Agent": "Mozilla/5.0 (compatible; zotero-add/1.0)"}
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            ctype = (r.headers.get("Content-Type") or "").lower()
+            if "html" not in ctype and "xml" not in ctype:
+                return ""
+            return r.read(2_000_000).decode("utf-8", "replace")
+    except Exception:  # noqa: BLE001 -- network fetch is best-effort
+        return ""
+
+
+def _container_field_for_type(item_type):
+    return {
+        "webpage": "websiteTitle",
+        "blogPost": "blogTitle",
+        "report": "institution",
+        "journalArticle": "publicationTitle",
+    }.get(item_type, "publicationTitle")
+
+
+def cmd_enrich(a):
+    """Extract metadata from attached HTML snapshots, PDFs, or URLs (dry-run by default)."""
+    if not a.items and not a.collection and not a.since and not a.all:
+        die("specify item key(s) or filter with --collection, --since, or --all")
+
+    allowed = {
+        "title",
+        "creators",
+        "date",
+        "pub",
+        "volume",
+        "issue",
+        "pages",
+        "doi",
+        "abstract",
+        "url",
+    }
+    req_fields = {x.strip().lower() for x in a.fields.split(",") if x.strip()}
+    bad = req_fields - allowed
+    if bad:
+        die(f"unknown field(s) in --fields: {', '.join(sorted(bad))}")
+
+    code = f"""
+const lib={lib_js(a.library)};
+const keys={J([k.strip().upper() for k in (a.items or []) if k.strip()])};
+const collKey={J(a.collection or "")};
+const since={J(a.since or "")};
+const items=[];
+if(keys.length>0){{
+  for(const k of keys){{
+    const it=Zotero.Items.getByLibraryAndKey(lib,k);
+    if(it && it.isRegularItem()) items.push(it);
+  }}
+}} else {{
+  const s=new Zotero.Search();
+  s.libraryID=lib;
+  s.addCondition('deleted','false');
+  if(collKey){{
+    const col=Zotero.Collections.getByLibraryAndKey(lib,collKey);
+    if(!col) throw new Error('no collection '+collKey);
+    s.addCondition('collectionID','is',col.id);
+  }}
+  if(since) s.addCondition('dateAdded','isAfter',since);
+  for(const it of await Zotero.Items.getAsync(await s.search())){{
+    if(it.isRegularItem()) items.push(it);
+  }}
+}}
+const out=[];
+for(const it of items){{
+  const getF=f=>{{
+    try{{
+      if(Zotero.ItemFields.isValidForType(Zotero.ItemFields.getID(f),it.itemTypeID))
+        return it.getField(f)||'';
+    }}catch(e){{}}
+    return null;
+  }};
+  const atts=[];
+  for(const aid of it.getAttachments()){{
+    const att=await Zotero.Items.getAsync(aid);
+    if(!att||att.deleted) continue;
+    let fp=null;
+    try{{fp=await att.getFilePathAsync();}}catch(e){{}}
+    atts.push({{key:att.key,ct:att.attachmentContentType||'',path:fp,url:att.getField('url')||''}});
+  }}
+  out.push({{
+    key:it.key,type:it.itemType,
+    title:it.getField('title')||'',
+    date:getF('date'),url:it.getField('url')||'',
+    DOI:getF('DOI'),abstractNote:getF('abstractNote'),
+    publicationTitle:getF('publicationTitle'),institution:getF('institution'),
+    websiteTitle:getF('websiteTitle'),blogTitle:getF('blogTitle'),
+    seriesTitle:getF('seriesTitle'),volume:getF('volume'),
+    issue:getF('issue'),pages:getF('pages'),
+    creators:it.getCreators(),attachments:atts
+  }});
+}}
+return JSON.stringify(out);"""
+    items = js(code, 120)
+    if not isinstance(items, list):
+        die(f"unexpected bridge response: {str(items)[:200]}")
+    if not items:
+        print("no matching regular items found")
+        return
+
+    updated = 0
+    for it in items:
+        html_meta = {}
+        pdf_meta = {}
+        for att in it.get("attachments", []):
+            p = att.get("path")
+            if not p or not os.path.isfile(p):
+                continue
+            ct = (att.get("ct") or "").lower()
+            if ("html" in ct or p.lower().endswith((".html", ".htm"))) and not html_meta:
+                try:
+                    with open(p, errors="replace") as fh:
+                        html_meta = extract_html_metadata(fh.read())
+                except OSError:
+                    pass
+            elif ("pdf" in ct or p.lower().endswith(".pdf")) and not pdf_meta:
+                pdf_meta = extract_pdf_metadata(p, url=att.get("url") or "")
+
+        if not html_meta and a.fetch_url and it.get("url"):
+            raw = _fetch_html_url(it["url"])
+            if raw:
+                html_meta = extract_html_metadata(raw)
+
+        # Merge PDF metadata first, then HTML metadata where richer
+        merged = dict(pdf_meta)
+        for k, v in html_meta.items():
+            if v and not merged.get(k):
+                merged[k] = v
+
+        cfield = _container_field_for_type(it["type"])
+        if merged.get("siteName") and not merged.get(cfield):
+            merged[cfield] = merged["siteName"]
+        if merged.get("publicationTitle") and cfield != "publicationTitle" and not merged.get(cfield):
+            merged[cfield] = merged["publicationTitle"]
+
+        field_updates = {}
+        new_creators = None
+
+        for zkey, alias in (
+            ("title", "title"),
+            ("date", "date"),
+            ("url", "url"),
+            ("DOI", "doi"),
+            ("abstractNote", "abstract"),
+            ("volume", "volume"),
+            ("issue", "issue"),
+            ("pages", "pages"),
+            (cfield, "pub"),
+            ("seriesTitle", "pub"),
+        ):
+            val = merged.get(zkey)
+            cur = it.get(zkey)
+            if (
+                val
+                and alias in req_fields
+                and cur is not None
+                and (a.force or cur == "")
+                and val != cur
+            ):
+                field_updates[zkey] = val
+
+        if (
+            "creators" in req_fields
+            and merged.get("creators")
+            and (a.force or not it.get("creators"))
+        ):
+            new_creators = merged["creators"]
+
+        if not field_updates and not new_creators:
+            continue
+
+        updated += 1
+        print(f"{it['key']} {it['type']} ({it.get('date') or '-'}) — {it['title'][:70]}")
+        for fk, fv in sorted(field_updates.items()):
+            prev = it.get(fk) or "-"
+            if fk == "abstractNote":
+                print(f"  {fk:<16}: + {fv[:90]!r} ({len(fv)} chars)")
+            else:
+                print(f"  {fk:<16}: {prev} -> {fv}")
+        if new_creators:
+            names = [
+                c.get("name") or f"{c.get('firstName', '')} {c.get('lastName', '')}".strip()
+                for c in new_creators
+            ]
+            print(f"  {'creators':<16}: -> {', '.join(names)}")
+
+        if a.apply:
+            intended = field_updates.get("title") or it["title"]
+            wcode = f"""
+const lib={lib_js(a.library)};
+const obj=Zotero.Items.getByLibraryAndKey(lib,{J(it['key'])});
+for(const [k,v] of Object.entries({J(field_updates)})){{try{{obj.setField(k,v);}}catch(e){{}}}}
+if({J(bool(new_creators))}) obj.setCreators({J(new_creators or [])});
+await obj.saveTx();"""
+            js(wcode, 60)
+            restore_title(a.library, it["key"], intended)
+            print(f"  applied updates to {it['key']}")
+
+    verb = "updated" if a.apply else "would update"
+    print(f"\nProcessed {len(items)} items: {updated} {verb}")
+    if not a.apply and updated:
+        print("dry-run: run with --apply to write changes")
+
+
+def cmd_audit_metadata(a):
+    """Report orphan attachments, missing creators/dates, missing files, and linked files."""
+    code = f"""
+const lib={lib_js(a.library)};
+const collKey={J(a.collection or "")};
+const since={J(a.since or "")};
+const s=new Zotero.Search();
+s.libraryID=lib;
+s.addCondition('deleted','false');
+if(collKey){{
+  const col=Zotero.Collections.getByLibraryAndKey(lib,collKey);
+  if(!col) throw new Error('no collection '+collKey);
+  s.addCondition('collectionID','is',col.id);
+}}
+if(since) s.addCondition('dateAdded','isAfter',since);
+const orphans=[],missingCreators=[],missingDate=[],noAttachment=[],linkedFiles=[];
+for(const it of await Zotero.Items.getAsync(await s.search())){{
+  if(it.isAttachment()){{
+    if(!it.parentItem){{
+      let fp=null;try{{fp=await it.getFilePathAsync();}}catch(e){{}}
+      orphans.push({{key:it.key,title:(it.getField('title')||'').slice(0,70),path:fp||it.attachmentPath||'',url:it.getField('url')||''}});
+    }}
+    if(it.attachmentLinkMode===2){{
+      let fp=null;try{{fp=await it.getFilePathAsync();}}catch(e){{}}
+      linkedFiles.push({{key:it.key,parent:it.parentItem?it.parentItem.key:'',title:(it.getField('title')||'').slice(0,60),path:fp||it.attachmentPath||''}});
+    }}
+    continue;
+  }}
+  if(!it.isRegularItem()) continue;
+  const title=(it.getField('title')||'').slice(0,70);
+  const ck=it.getField('citationKey')||'';
+  if(it.getCreators().length===0) missingCreators.push({{key:it.key,citekey:ck,type:it.itemType,title}});
+  let d='';try{{d=it.getField('date')||'';}}catch(e){{d='n/a';}}
+  if(d==='') missingDate.push({{key:it.key,citekey:ck,type:it.itemType,title}});
+  const atts=it.getAttachments();
+  if(atts.length===0) noAttachment.push({{key:it.key,citekey:ck,type:it.itemType,title}});
+  else if(collKey){{
+    for(const aid of atts){{
+      const att=await Zotero.Items.getAsync(aid);
+      if(att && !att.deleted && att.attachmentLinkMode===2){{
+        let fp=null;try{{fp=await att.getFilePathAsync();}}catch(e){{}}
+        linkedFiles.push({{key:att.key,parent:it.key,title:(att.getField('title')||'').slice(0,60),path:fp||att.attachmentPath||''}});
+      }}
+    }}
+  }}
+}}
+return JSON.stringify({{orphans,missingCreators,missingDate,noAttachment,linkedFiles}});"""
+    r = js(code, 180)
+    if not isinstance(r, dict):
+        die(f"unexpected audit-metadata result: {str(r)[:200]}")
+    if a.json:
+        print(json.dumps(r, indent=2))
+        total = sum(len(v) for v in r.values())
+        sys.exit(1 if total else 0)
+    total = 0
+    for kind, label in (
+        ("orphans", "orphan-attachment"),
+        ("missingCreators", "missing-creators"),
+        ("missingDate", "missing-date"),
+        ("noAttachment", "no-attachment"),
+        ("linkedFiles", "linked-file"),
+    ):
+        for row in r.get(kind, []):
+            total += 1
+            extra = (
+                f" -> {row.get('path') or row.get('url')}"
+                if kind in ("orphans", "linkedFiles")
+                else f" [{row.get('citekey') or '-'}]"
+            )
+            print(f"{label:<18} {row['key']} {row['title']}{extra}")
+    if not total:
+        print("metadata audit clean")
+    sys.exit(1 if total else 0)
+
+
+def cmd_to_stored(a):
+    """Convert linkMode=2 linked attachments into Zotero-managed stored copies."""
+    if not a.items and not a.collection:
+        die("specify attachment/parent key(s) or --collection COLLKEY")
+    code = f"""
+const lib={lib_js(a.library)};
+const keys={J([k.strip().upper() for k in (a.items or []) if k.strip()])};
+const collKey={J(a.collection or "")};
+const targets=[];
+const seen=new Set();
+const addAtt=async att=>{{
+  if(!att||att.deleted||!att.isAttachment()||att.attachmentLinkMode!==2) return;
+  if(seen.has(att.key)) return;
+  seen.add(att.key);
+  let fp=null;try{{fp=await att.getFilePathAsync();}}catch(e){{}}
+  targets.push({{key:att.key,parent:att.parentItem?att.parentItem.key:'',title:att.getField('title')||'',path:fp||att.attachmentPath||''}});
+}};
+if(keys.length>0){{
+  for(const k of keys){{
+    const it=Zotero.Items.getByLibraryAndKey(lib,k);
+    if(!it) continue;
+    if(it.isAttachment()) await addAtt(it);
+    else if(it.isRegularItem()){{
+      for(const aid of it.getAttachments()) await addAtt(await Zotero.Items.getAsync(aid));
+    }}
+  }}
+}} else {{
+  const col=Zotero.Collections.getByLibraryAndKey(lib,collKey);
+  if(!col) throw new Error('no collection '+collKey);
+  for(const it of col.getChildItems()){{
+    if(it.isAttachment()) await addAtt(it);
+    else if(it.isRegularItem()){{
+      for(const aid of it.getAttachments()) await addAtt(await Zotero.Items.getAsync(aid));
+    }}
+  }}
+}}
+return JSON.stringify(targets);"""
+    targets = js(code, 120)
+    if not isinstance(targets, list):
+        die(f"unexpected response: {str(targets)[:200]}")
+    if not targets:
+        print("no linked-file attachments (linkMode=2) found")
+        return
+    for t in targets:
+        if a.dry_run:
+            print(f"dry-run: would convert {t['key']} [{t['parent'] or '-'}]: {t['path']}")
+            continue
+        if not t["path"] or not os.path.isfile(t["path"]):
+            print(f"SKIP {t['key']}: linked file missing ({t['path']})")
+            continue
+        res = js(
+            f"""const lib={lib_js(a.library)};
+const att=Zotero.Items.getByLibraryAndKey(lib,{J(t['key'])});
+const moved=await Zotero.Attachments.convertLinkedFileToStoredFile(att,{{move:{J(not a.keep_original)}}});
+if(!moved) throw new Error('conversion returned false for '+{J(t['key'])});
+return JSON.stringify({{oldKey:{J(t['key'])},newKey:moved.key,path:await moved.getFilePathAsync()}});""",
+            120,
+        )
+        if not isinstance(res, dict) or not res.get("newKey"):
+            die(f"conversion failed for {t['key']}: {res}")
+        print(f"converted {res['oldKey']} -> {res['newKey']}: {res['path']}")
+
+
 def cmd_repair(a):
     code = f"""
 const lib={lib_js(a.library)};
@@ -1891,6 +2867,41 @@ Direct arguments:
     p.set_defaults(fn=cmd_item)
 
     p = sub.add_parser(
+        "update",
+        help="update an existing item's type, creators, fields, tags, or collections",
+    )
+    p.add_argument("item", help="Zotero item key (8 chars)")
+    p.add_argument("--type", help="new Zotero item type (e.g. journalArticle, report, webpage)")
+    p.add_argument("--title")
+    p.add_argument("--key", help="citation key to pin (Zotero 7 citationKey field)")
+    p.add_argument("--person", action=Ordered, metavar="'Last, First[@role]'")
+    p.add_argument("--org", action=Ordered, metavar="'Name[@role]'")
+    p.add_argument(
+        "--replace-creators",
+        action="store_true",
+        help="replace existing creators with --person/--org (default: append)",
+    )
+    p.add_argument(
+        "--clear-creators",
+        action="store_true",
+        help="clear existing creators before applying --person/--org",
+    )
+    p.add_argument("--date")
+    p.add_argument("--url")
+    p.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="name=value",
+        help="any Zotero field, e.g. publicationTitle=…, volume=…, pages=…",
+    )
+    p.add_argument("--collection", action="append", metavar="COLLKEY")
+    p.add_argument("--remove-collection", action="append", metavar="COLLKEY")
+    p.add_argument("--tag", action="append")
+    p.add_argument("--untag", action="append")
+    p.set_defaults(fn=cmd_update)
+
+    p = sub.add_parser(
         "import-doi",
         help="create an item from Crossref metadata by DOI (dup-checked), then fetch its PDF",
     )
@@ -1930,10 +2941,23 @@ Direct arguments:
     p.set_defaults(fn=cmd_attach)
 
     p = sub.add_parser(
-        "adopt",
-        help="create a parent item for an orphan PDF (DOI/title lookup) and link it",
+        "reparent",
+        help="move an existing standalone/child attachment under a parent item",
     )
-    p.add_argument("file", help="local PDF file to adopt")
+    p.add_argument("attachment", help="existing Zotero attachment key (8 chars)")
+    p.add_argument("parent", help="target parent item key (8 chars)")
+    p.add_argument("--title", help="new attachment title (e.g. 'Full Text PDF')")
+    p.add_argument("--url", help="URL to set on the attachment")
+    p.set_defaults(fn=cmd_reparent)
+
+    p = sub.add_parser(
+        "adopt",
+        help="create a parent item for an orphan PDF path or Zotero attachment key",
+    )
+    p.add_argument(
+        "file",
+        help="local PDF file or existing standalone Zotero attachment key (8 chars)",
+    )
     p.add_argument("--key", help="citation key to pin on the created item")
     p.add_argument("--collection", action="append", metavar="COLLKEY")
     p.add_argument("--tag", action="append")
@@ -2028,6 +3052,57 @@ Direct arguments:
     p.set_defaults(fn=cmd_fill_metadata)
 
     p = sub.add_parser(
+        "enrich",
+        help="extract missing metadata from attached HTML snapshots, PDFs, or URLs",
+    )
+    p.add_argument("items", nargs="*", help="Zotero item key(s) (8 chars)")
+    p.add_argument("--collection", metavar="COLLKEY")
+    p.add_argument("--since", metavar="YYYY-MM-DD")
+    p.add_argument("--all", action="store_true")
+    p.add_argument(
+        "--fetch-url",
+        action="store_true",
+        help="fetch item URL over HTTP if no HTML snapshot is attached",
+    )
+    p.add_argument(
+        "--fields",
+        default="title,creators,date,pub,volume,issue,pages,doi,abstract,url",
+        help="comma-separated fields to consider",
+    )
+    p.add_argument(
+        "--force", action="store_true", help="overwrite non-empty fields/creators"
+    )
+    p.add_argument(
+        "--apply",
+        action="store_true",
+        help="write changes to Zotero (default: dry-run diff only)",
+    )
+    p.set_defaults(fn=cmd_enrich)
+
+    p = sub.add_parser(
+        "audit-metadata",
+        help="report orphan PDFs, missing creators/dates, missing attachments, and linked files",
+    )
+    p.add_argument("--collection", metavar="COLLKEY")
+    p.add_argument("--since", metavar="YYYY-MM-DD")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(fn=cmd_audit_metadata)
+
+    p = sub.add_parser(
+        "to-stored",
+        help="convert linkMode=2 linked attachments into Zotero-managed storage/ files",
+    )
+    p.add_argument("items", nargs="*", help="attachment or parent item key(s)")
+    p.add_argument("--collection", metavar="COLLKEY")
+    p.add_argument(
+        "--keep-original",
+        action="store_true",
+        help="copy instead of moving the linked file into storage/",
+    )
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(fn=cmd_to_stored)
+
+    p = sub.add_parser(
         "repair", help="move files Attanger displaced back into group storage"
     )
     p.add_argument(
@@ -2058,7 +3133,7 @@ Direct arguments:
             "say which library: --library user | <groupName> | <groupID> (or set ZOTERO_LIBRARY)"
         )
     apply_current_collection(a)
-    if a.cmd == "item":
+    if a.cmd in ("item", "update"):
         a.field_dict = {}
         for f in a.field:
             if "=" not in f:

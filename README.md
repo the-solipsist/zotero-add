@@ -130,16 +130,33 @@ zotero-add import-doi 10.1017/S0035869X00130837 --key burrowProtoIndoaryans1973
 ```
 
 #### Adopt an Orphan PDF (`adopt`)
-Takes a local PDF, extracts its DOI or arXiv ID from text (or matches title/author/year via OpenAlex), creates the parent item, and links or stores the file:
+Takes a local PDF or an existing standalone Zotero attachment key (`ATTKEY`), extracts its DOI or arXiv ID (or matches title/author/year via OpenAlex, or falls back to PDF metadata/frontmatter), creates the parent item, and links/stores/re-parents the file:
 
 ```sh
 zotero-add adopt ~/papers/mystery-paper.pdf
-zotero-add adopt ~/papers/mystery-paper.pdf --stored  # copy into Zotero storage instead of linking
+zotero-add adopt ~/papers/mystery-paper.pdf --stored  # copy into Zotero storage instead of linking in place
+zotero-add adopt JHKB9I8I                            # adopt an existing standalone attachment key in place
 ```
 
-### 3. Backfill Missing Metadata (`fill-metadata`)
+#### Update an Existing Item (`update`)
+Updates item type, creators (persons or corporate orgs), citation key, tags, collections, and any metadata field (with Linter title-restore protection):
 
-Finds missing identifiers and bibliographic fields (`DOI`, `abstractNote`, `language`, `date`) via OpenAlex and Crossref using strict matching (title similarity $\ge 70\%$, publication year $\pm 1$, author surname overlap):
+```sh
+zotero-add update ICW5AWDN --type journalArticle --title "Causing Copyright" \
+  --person "Balganesh, Shyamkrishna" --replace-creators \
+  --date 2017-01 --field publicationTitle="Columbia Law Review" --field volume=117 --field pages=1-78
+```
+
+#### Re-parent an Existing Attachment (`reparent`)
+Moves an existing standalone or child attachment under a parent item without creating duplicate files:
+
+```sh
+zotero-add reparent XVPPDXPA 6F9QL38M --title "Full Text PDF"
+```
+
+### 3. Backfill Missing Metadata (`fill-metadata`, `enrich`)
+
+`fill-metadata` finds missing identifiers and bibliographic fields (`DOI`, `abstractNote`, `language`, `date`) via OpenAlex and Crossref using strict matching (title similarity $\ge 70\%$, publication year $\pm 1$, author surname overlap):
 
 ```sh
 # Dry-run diff preview (default)
@@ -152,6 +169,13 @@ zotero-add fill-metadata --collection DEADB33F --apply
 
 # Restrict to specific fields
 zotero-add fill-metadata ITEMKEY --fields doi,abstract --apply
+```
+
+`enrich` extracts missing metadata (title, creators, date, container/institution, volume/issue/pages, DOI, abstract) from **attached HTML snapshots, attached PDFs, or item URLs** (`--fetch-url`), using JSON-LD, Highwire `citation_*`, Dublin Core, OpenGraph, and PDF docinfo/text heuristics (dry-run by default):
+
+```sh
+zotero-add enrich --collection CR9BETMU
+zotero-add enrich Y2BC7EJ8 --fetch-url --apply
 ```
 
 ### 4. Fetch Full-Text PDFs (`fetch-pdf`)
@@ -171,7 +195,7 @@ Attaches local files or webpage snapshots to an existing item and verifies that 
 zotero-add attach ITEMKEY --file document.pdf --snapshot
 ```
 
-### 6. Verify and Repair Library Health (`check`, `audit`, `repair`)
+### 6. Verify and Repair Library Health (`check`, `audit`, `audit-metadata`, `to-stored`, `repair`)
 
 ```sh
 # Inspect an individual item's attachments and verify file existence
@@ -180,6 +204,12 @@ zotero-add check ITEMKEY
 # Audit whole library: reports missing files and unlinked disk orphans
 zotero-add audit
 zotero-add audit --since 2026-10-01
+
+# Audit collection/library metadata: orphan attachments, missing creators/dates/attachments, linked files
+zotero-add audit-metadata --collection CR9BETMU
+
+# Convert linkMode=2 linked attachments into Zotero-managed storage/ files
+zotero-add to-stored --collection CR9BETMU --dry-run
 
 # Repair displaced files: restores files moved by auto-mover plugins back into storage/
 zotero-add repair --since 2026-10-01
